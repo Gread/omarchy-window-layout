@@ -2,12 +2,17 @@
 # Optional automations of the Window Layout plugin (gread.window-layout).
 #
 # Usage: session save               snapshot every workspace into layout.json
-#        session restore [--login]  reopen what is missing and put it back in place
+#        session restore [--login|--place]
+#                                   reopen what is missing and put it back in
+#                                   place (--place: only move open windows)
 #        session login              restore once per Hyprland session, if enabled
 #        session dock removed|added|lid|startup
 #                                   laptop display follows the external display,
 #                                   if enabled
-#        session config set <restoreOnLogin|laptopDock> <true|false>
+#                                   then, with one display left, move the open
+#                                   windows back to their saved numbers, if
+#                                   enabled
+#        session config set <restoreOnLogin|laptopDock|keepPlaces> <true|false>
 #
 # Settings and the saved layout live in ~/.config/gread.window-layout/; what
 # each run decided is logged to ~/.local/state/gread.window-layout/session.log.
@@ -178,6 +183,8 @@ restore() {
   local block
   block=$(focused_block)
   log "restore${login:+ ($login)} (workspaces $((block * 10 + 1))-$((block * 10 + 10)))"
+  local place=""
+  [[ $login == "--place" ]] && place=1 login=""
 
   count=$(jq '.workspaces | length' "$LAYOUT")
   for ((i = 0; i < count; i++)); do
@@ -189,6 +196,7 @@ restore() {
     while IFS=$'\t' read -r -u 3 class cmd; do
       [[ -n $class ]] || continue
       addr=$(unclaimed_window "$class" "$used")
+      [[ -z $addr && -n $place ]] && continue
       # Something just started (this restore or the login) and may still be
       # reopening its own windows, as a browser restoring its session reopens
       # its web apps. Give it a moment before opening a duplicate.
@@ -227,6 +235,13 @@ restore() {
       splits+=("$ws ${placed[0]} ${placed[1]} $(jq -r ".workspaces[$i].split" "$LAYOUT") $(jq -r ".workspaces[$i].ratio" "$LAYOUT")")
     fi
   done
+
+  # Only putting windows back after a display change: leave splits and focus
+  # alone, you may be typing.
+  if [[ -n $place ]]; then
+    log "restore done"
+    return 0
+  fi
 
   # Same direction, same order, same ratio as when saved. The layout
   # dispatchers act on the focused window, so this has to visit each
@@ -394,11 +409,46 @@ dock() {
   esac
 }
 
+# ---- Keep places -----------------------------------------------------------
+#
+# Omarchy 4.5 gives every monitor its own workspaces. When a display goes away
+# its workspaces are appended after the remaining monitor's own, so they get
+# other numbers (Claude on 2 ends up on 1 or 3), and they keep those when the
+# display comes back. With a single display left, put the open windows of the
+# saved layout back on their numbers in its block.
+
+real_monitors() {
+  hyprctl monitors -j | jq -r '[.[] | select(.name | test("^FALLBACK$|^HEADLESS-") | not)
+    | select(.disabled == false)] | map(.name) | sort | join(" ")'
+}
+
+follow() {
+  local event="$1" last now stable=0 waited=0
+  setting keepPlaces || return 0
+  [[ -f $LAYOUT ]] || return 0
+  # Wait for the dust to settle: Omarchy reconciles a removal a second later,
+  # the laptop display may be turned on or off, and a display can drop and
+  # come back right away.
+  last=$(real_monitors)
+  while ((stable < 3 && waited < 30)); do
+    sleep 1
+    ((waited++))
+    now=$(real_monitors)
+    if [[ $now == "$last" ]]; then ((stable++)); else stable=0 last=$now; fi
+  done
+  if [[ -z $last || $last == *" "* ]]; then
+    log "keep places ($event): ${last:-no display}, nothing to do"
+    return 0
+  fi
+  log "keep places ($event): only $last"
+  restore --place
+}
+
 # ---- Settings -------------------------------------------------------------
 
 config_set() {
   local key="$1" value="$2"
-  [[ $key =~ ^(restoreOnLogin|laptopDock)$ ]] || die "invalid: key"
+  [[ $key =~ ^(restoreOnLogin|laptopDock|keepPlaces)$ ]] || die "invalid: key"
   [[ $value =~ ^(true|false)$ ]] || die "invalid: value"
   [[ -f $CONFIG ]] || echo '{}' >"$CONFIG"
   jq --arg k "$key" --argjson v "$value" '.[$k] = $v' "$CONFIG" >"$CONFIG.tmp" && mv "$CONFIG.tmp" "$CONFIG"
@@ -412,6 +462,9 @@ case "${1:-}" in
   dock)
     [[ ${2:-} =~ ^(removed|added|lid|startup)$ ]] || die "invalid: event"
     dock "$2"
+    # Release the dock lock: the next plug or unplug must not wait for this.
+    exec 5>&-
+    [[ $2 == startup ]] || follow "$2"
     ;;
   config)
     [[ ${2:-} == "set" ]] || die "invalid: config"

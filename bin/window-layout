@@ -73,6 +73,7 @@ status() {
         gapsOff: $gapsOff,
         restoreOnLogin: ($config.restoreOnLogin == true),
         laptopDock: ($config.laptopDock == true),
+        keepPlaces: ($config.keepPlaces == true),
         saved: $saved
       }'
 }

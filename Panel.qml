@@ -413,6 +413,15 @@ Panel {
             onClicked: root.session(["config", "set", "restoreOnLogin", String(!root.info.restoreOnLogin)])
           }
 
+          Btn {
+            width: root.innerWidth
+            icon: "󰹑"
+            label: root.tr("keepPlaces")
+            active: root.info ? root.info.keepPlaces : false
+            available: root.hasSaved
+            onClicked: root.session(["config", "set", "keepPlaces", String(!root.info.keepPlaces)])
+          }
+
           Hint {
             width: root.innerWidth
             wrapMode: Text.WordWrap

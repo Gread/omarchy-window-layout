@@ -18,7 +18,7 @@ shown at the top, so you always know what a button will change.
 | **Split** | Toggle split (side by side ⇄ stacked) · Swap sides · Ratios 30/70, 40/60, 50/50, 60/40, 70/30 |
 | **Move window** | Swap with the neighbor (↑ ← → ↓) · Send to workspace 1–9 · Send to another display |
 | **Workspace** | Toggle dwindle/scrolling layout · Toggle gaps · Move the workspace to another display |
-| **Saved layout** | Save current · Restore · Restore at login |
+| **Saved layout** | Save current · Restore · Restore at login · Keep places when a display leaves |
 | **Displays** (laptops) | External only · Extend (external display left, right, above or below) · Mirror the laptop display · Automatic laptop display |
 
 Buttons that don't apply right now are dimmed. For example, split ratios need a
@@ -38,6 +38,13 @@ Windows that are already open are moved, not reopened. With **Restore at login**
 on, this happens once per session when you log in, so even an abrupt power-off
 comes back to the same layout. Browser tabs come back only if the browser itself
 is set to continue where you left off.
+
+Omarchy gives every monitor its own workspaces 1-10. When a display is unplugged,
+its workspaces are appended after the remaining monitor's own and get other
+numbers, which they keep when the display comes back. With **Keep places when a
+display leaves** on, once a plug or unplug settles with a single display on, the
+open windows of the saved layout are moved back to their numbers on it. Nothing
+is reopened, and with two displays on nothing is moved.
 
 The exact order and ratio are restored for workspaces with one or two windows;
 with more, the windows land on the right workspace in the saved order. The
