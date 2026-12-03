@@ -39,6 +39,13 @@ on, this happens once per session when you log in, so even an abrupt power-off
 comes back to the same layout. Browser tabs come back only if the browser itself
 is set to continue where you left off.
 
+Restoring happens in the background: each app opens out of sight and goes
+straight to its own workspace, so the workspace you are on never changes and
+nothing opens on it. A workspace's split direction and ratio are set the first
+time you visit it. Chromium web apps are recognised under XWayland too, where
+every Chromium window has the same class, by the app's name or host in the
+window title.
+
 Omarchy gives every monitor its own workspaces 1-10. When a display is unplugged,
 its workspaces are appended after the remaining monitor's own and get other
 numbers, which they keep when the display comes back. With **Keep places when a

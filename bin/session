@@ -56,6 +56,50 @@ dispatch() {
   [[ $out == "ok" ]] || log "  hyprctl refused: $1 → $out"
 }
 
+# ---- Window identity -----------------------------------------------------------
+#
+# A window is known by its class. Chromium on Wayland gives each web app its own
+# class (chrome-<host>_<path>-<profile>), but under XWayland every Chromium
+# window is just "Chromium"; there the web app is recognised by its title,
+# which carries the app's name or host ("… | Microsoft Teams", "… - Outlook",
+# "web.whatsapp.com"), and the key is the class it would have on Wayland, so a
+# layout saved either way matches. A plain browser window ends in " - Chromium".
+# A window whose title names neither (a web app still loading) is
+# "chromium-app" until it does.
+
+# [{name, host, cls}] for every Omarchy web app (omarchy-launch-webapp entry).
+webapps_json() {
+  local dir f name url host path
+  for dir in "${APP_DIRS[@]}"; do
+    for f in "$dir"/*.desktop; do
+      [[ -f $f ]] && grep -q 'omarchy-launch-webapp' "$f" || continue
+      name=$(grep -m1 '^Name=' "$f" | cut -d= -f2-)
+      url=$(grep -m1 '^Exec=' "$f" | grep -oE 'https?://[^ "'"'"']+')
+      [[ $url =~ ^https?://([^/?#]+)([^?#]*) ]] || continue
+      host=${BASH_REMATCH[1]} path=${BASH_REMATCH[2]:-/}
+      jq -cn --arg n "$name" --arg h "$host" --arg c "chrome-${host}_${path//\//_}-Default" \
+        '{name: $n, host: ($h | ascii_downcase), cls: $c}'
+    done
+  done | jq -cs 'unique_by(.cls)'
+}
+WEBAPPS=""
+
+# hyprctl clients with a .key added to each window.
+clients() {
+  [[ -n $WEBAPPS ]] || WEBAPPS=$(webapps_json)
+  hyprctl clients -j | jq --argjson apps "${WEBAPPS:-[]}" '
+    map(. + {key: (
+      if .xwayland and (.class | ascii_downcase) == "chromium" then
+        .title as $t
+        | if ($t | test(" - Chromium$")) then "chromium"
+          else (first($apps[] as $a
+                  | select(($t | ascii_downcase | contains($a.host))
+                           or (($a.name | length) >= 3 and ($t | test("\\b" + $a.name + "\\b"; "i"))))
+                  | $a.cls) // "chromium-app")
+          end
+      else .class end)})'
+}
+
 # ---- Saving -------------------------------------------------------------------
 
 APP_DIRS=(
@@ -92,9 +136,11 @@ command_for() {
 save() {
   local rows ws class pid commands="{}"
   # Tiled windows on regular workspaces, left to right, top to bottom.
-  rows=$(hyprctl clients -j | jq -r '
+  local all
+  all=$(clients)
+  rows=$(jq -r '
     [.[] | select(.mapped and .workspace.id > 0 and (.floating | not))]
-    | sort_by(.workspace.id, .at[0], .at[1]) | .[] | "\(.class)\t\(.pid)"')
+    | sort_by(.workspace.id, .at[0], .at[1]) | .[] | "\(.key)\t\(.pid)"' <<<"$all")
   [[ -n $rows ]] || die "no_window"
 
   while IFS=$'\t' read -r class pid; do
@@ -102,7 +148,7 @@ save() {
     commands=$(jq --arg c "$class" --arg cmd "$(command_for "$class" "$pid")" '. + {($c): $cmd}' <<<"$commands")
   done <<<"$rows"
 
-  hyprctl clients -j | jq --argjson commands "$commands" --arg at "$(date -Iseconds)" '
+  jq --argjson commands "$commands" --arg at "$(date -Iseconds)" '
     [.[] | select(.mapped and .workspace.id > 0 and (.floating | not))]
     | sort_by(.workspace.id, .at[0], .at[1])
     | group_by(.workspace.id)
@@ -117,9 +163,9 @@ save() {
                        else 2 * $w[0].size[0] / ($w[0].size[0] + $w[1].size[0]) end)
                       | (. * 20 | round) / 20 | if . < 0.1 then 0.1 elif . > 1.9 then 1.9 else . end
                     else 1 end),
-            apps: ($w | map({class, command: ($commands[.class] // "")}))
+            apps: ($w | map({class: .key, command: ($commands[.key] // "")}))
           })
-    | {savedAt: $at, workspaces: .}' >"$LAYOUT.tmp" && mv "$LAYOUT.tmp" "$LAYOUT"
+    | {savedAt: $at, workspaces: .}' <<<"$all" >"$LAYOUT.tmp" && mv "$LAYOUT.tmp" "$LAYOUT"
 
   log "saved: $(jq -r '[.workspaces[] | "ws\(.id)=\([.apps[].class] | join("+"))"] | join(" ")' "$LAYOUT")"
 }
@@ -128,8 +174,8 @@ save() {
 
 # Windows of exactly this class, most recently focused first.
 windows_of() {
-  hyprctl clients -j | jq -r --arg c "$1" \
-    '[.[] | select(.mapped and .class == $c)] | sort_by(.focusHistoryID) | .[].address'
+  clients | jq -r --arg c "$1" \
+    '[.[] | select(.mapped and .key == $c)] | sort_by(.focusHistoryID) | .[].address'
 }
 
 # The first window of this class that no earlier layout entry has claimed.
@@ -170,8 +216,82 @@ focused_block() {
     "${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/monitor-workspaces" 2>/dev/null | grep -E '^[0-9]+$' || echo 0
 }
 
+# While restoring, windows of the layout's apps open on a hidden special
+# workspace and are moved from there to their own workspace with follow off,
+# so nothing opens on the workspace you are looking at and the view never
+# changes. A Chromium window under XWayland is caught by its plain class.
+HOLD="special:gread-restore"
+HOLD_RULE="gread-window-layout-restore"
+
+hold_windows() {
+  local classes
+  classes=$(jq -r '[.workspaces[].apps[].class] | unique | map(gsub("(?<c>[.+*?()\\[\\]{}|^$\\\\])"; "\\\(.c)")) | join("|")' "$LAYOUT")
+  [[ -n $classes ]] || return 0
+  dispatch_eval "hl.window_rule({ name = '$HOLD_RULE', enabled = true, match = { class = [[^($classes|[Cc]hromium)\$]] }, workspace = '$HOLD silent' })"
+}
+
+release_windows() {
+  dispatch_eval "hl.window_rule({ name = '$HOLD_RULE', enabled = false })"
+}
+
+dispatch_eval() {
+  local out
+  out=$(hyprctl eval "$1" 2>&1)
+  [[ $out == "ok" ]] || log "  hyprctl eval refused: $1 → $out"
+}
+
+# Fixing a split needs the window focused, so it waits until you visit that
+# workspace yourself: a background watcher applies it the moment you arrive.
+apply_split() {
+  local ws="$1" first="$2" second="$3" split="$4" ratio="$5" fx fy sx sy back
+  [[ $ratio =~ ^[0-9]+(\.[0-9]+)?$ ]] || ratio=1
+  read -r fx fy < <(position_of "$first")
+  read -r sx sy < <(position_of "$second")
+  [[ -n ${fx:-} && -n ${sx:-} ]] || return 0
+  back=$(hyprctl activewindow -j | jq -r '.address // empty')
+  dispatch "hl.dsp.focus({ window = \"address:$first\" })"
+  if [[ $split == "side" && $fx == "$sx" ]] || [[ $split == "stacked" && $fy == "$sy" ]]; then
+    dispatch 'hl.dsp.layout("togglesplit")'
+    sleep 0.1
+    read -r fx fy < <(position_of "$first")
+    read -r sx sy < <(position_of "$second")
+  fi
+  if { [[ $split == "side" ]] && ((fx > sx)); } || { [[ $split == "stacked" ]] && ((fy > sy)); }; then
+    dispatch 'hl.dsp.layout("swapsplit")'
+  fi
+  dispatch "hl.dsp.layout(\"splitratio $ratio exact\")"
+  [[ -n $back && $back != "$first" ]] && dispatch "hl.dsp.focus({ window = \"address:$back\" })"
+  log "  ws$ws: $split, ratio $ratio"
+}
+
+PENDING="$RUN/pending-splits"
+
+# Apply the pending split of every workspace now on screen, then each one as
+# you arrive, for up to 12 hours.
+watch_splits() {
+  local sock="${XDG_RUNTIME_DIR}/hypr/${HYPRLAND_INSTANCE_SIGNATURE}/.socket2.sock" line ws
+  [[ -s $PENDING && -S $sock ]] || return 0
+  [[ -f $RUN/split-watcher.pid ]] && kill "$(cat "$RUN/split-watcher.pid")" 2>/dev/null
+  echo $BASHPID >"$RUN/split-watcher.pid"
+  split_here() {
+    local job
+    job=$(awk -v w="$1" '$1 == w' "$PENDING" | head -1)
+    [[ -n $job ]] || return 0
+    awk -v w="$1" '$1 != w' "$PENDING" >"$PENDING.tmp" && mv "$PENDING.tmp" "$PENDING"
+    # shellcheck disable=SC2086
+    apply_split $job
+  }
+  for ws in $(hyprctl monitors -j | jq -r '.[].activeWorkspace.id'); do split_here "$ws"; done
+  while [[ -s $PENDING ]] && IFS= read -r -t 43200 line; do
+    [[ $line == workspacev2\>\>* ]] || continue
+    ws=${line#workspacev2>>}
+    split_here "${ws%%,*}"
+  done < <(socat -U - "UNIX-CONNECT:$sock")
+  rm -f "$RUN/split-watcher.pid"
+}
+
 restore() {
-  local login="${1:-}" start_ws count i ws class cmd addr used=" " last_launch=0 splits=()
+  local login="${1:-}" count i ws class cmd addr used=" " last_launch=0
   # At login other apps are starting too; treat the start like a launch.
   [[ $login == "--login" ]] && last_launch=$EPOCHSECONDS
   [[ -f $LAYOUT ]] || die "no_layout"
@@ -179,12 +299,18 @@ restore() {
   exec 7>"$RUN/restore.lock"
   flock -n 7 || return 0
 
-  start_ws=$(hyprctl activeworkspace -j | jq -r .id)
-  local block
+  local block start_ws
   block=$(focused_block)
+  start_ws=$(hyprctl activeworkspace -j | jq -r .id)
   log "restore${login:+ ($login)} (workspaces $((block * 10 + 1))-$((block * 10 + 10)))"
   local place=""
   [[ $login == "--place" ]] && place=1 login=""
+
+  if [[ -z $place ]]; then
+    hold_windows
+    trap 'release_windows' EXIT
+    : >"$PENDING"
+  fi
 
   count=$(jq '.workspaces | length' "$LAYOUT")
   for ((i = 0; i < count; i++)); do
@@ -201,7 +327,6 @@ restore() {
       # reopening its own windows, as a browser restoring its session reopens
       # its web apps. Give it a moment before opening a duplicate.
       if [[ -z $addr ]] && ((EPOCHSECONDS - last_launch < 20)); then
-        # A browser reopening a whole session takes longer for its web apps.
         local tries=20
         [[ $class == chrome-* ]] && tries=40
         for _ in $(seq 1 "$tries"); do
@@ -222,60 +347,37 @@ restore() {
         last_launch=$EPOCHSECONDS
       fi
       used+="$addr "
-      if [[ $(hyprctl clients -j | jq -r --arg a "$addr" '.[] | select(.address == $a) | .workspace.id') != "$ws" ]]; then
+      if [[ $(hyprctl clients -j | jq -r --arg a "$addr" '.[] | select(.address == $a) | .workspace.name') != "$ws" ]]; then
         dispatch "hl.dsp.window.move({ window = \"address:$addr\", workspace = \"$ws\", follow = false })"
       fi
       placed+=("$addr")
       log "  ws$ws: $class → $addr"
     done 3< <(jq -r ".workspaces[$i].apps[] | \"\(.class)\t\(.command)\"" "$LAYOUT")
 
-    # Two windows: their split is fixed after every workspace is filled
-    # (see below).
-    if ((${#placed[@]} == 2)); then
-      splits+=("$ws ${placed[0]} ${placed[1]} $(jq -r ".workspaces[$i].split" "$LAYOUT") $(jq -r ".workspaces[$i].ratio" "$LAYOUT")")
+    if ((${#placed[@]} == 2)) && [[ -z $place ]]; then
+      echo "$ws ${placed[0]} ${placed[1]} $(jq -r ".workspaces[$i].split" "$LAYOUT") $(jq -r ".workspaces[$i].ratio" "$LAYOUT")" >>"$PENDING"
     fi
   done
 
-  # Only putting windows back after a display change: leave splits and focus
-  # alone, you may be typing.
   if [[ -n $place ]]; then
     log "restore done"
     return 0
   fi
 
-  # Same direction, same order, same ratio as when saved. The layout
-  # dispatchers act on the focused window, so this has to visit each
-  # workspace: done here in one quick pass rather than while apps are still
-  # starting, then back to wherever you are by now.
-  local here job split ratio first second fx fy sx sy
-  here=$(hyprctl activeworkspace -j | jq -r .id)
-  if [[ $login == "--login" && $here == "$start_ws" ]]; then
-    here=$(jq -r '.workspaces[0].id // 1' "$LAYOUT")
-    [[ $here =~ ^[0-9]+$ ]] && here=$((block * 10 + (here - 1) % 10 + 1))
-  fi
-  for job in "${splits[@]}"; do
-    read -r ws first second split ratio <<<"$job"
-    [[ $ratio =~ ^[0-9]+(\.[0-9]+)?$ ]] || ratio=1
-    read -r fx fy < <(position_of "$first")
-    read -r sx sy < <(position_of "$second")
-    [[ -n ${fx:-} && -n ${sx:-} ]] || continue
-
-    dispatch "hl.dsp.focus({ window = \"address:$first\" })"
-    if [[ $split == "side" && $fx == "$sx" ]] || [[ $split == "stacked" && $fy == "$sy" ]]; then
-      dispatch 'hl.dsp.layout("togglesplit")'
-      sleep 0.1
-      read -r fx fy < <(position_of "$first")
-      read -r sx sy < <(position_of "$second")
-    fi
-    if { [[ $split == "side" ]] && ((fx > sx)); } || { [[ $split == "stacked" ]] && ((fy > sy)); }; then
-      dispatch 'hl.dsp.layout("swapsplit")'
-    fi
-    dispatch "hl.dsp.layout(\"splitratio $ratio exact\")"
-    log "  ws$ws: $split, ratio $ratio"
+  # Give late windows (a browser's own extra windows) a moment, then stop
+  # holding and hand anything left over to the workspace you started on.
+  sleep 2
+  release_windows
+  trap - EXIT
+  for addr in $(hyprctl clients -j | jq -r --arg h "$HOLD" '.[] | select(.workspace.name == $h) | .address'); do
+    dispatch "hl.dsp.window.move({ window = \"address:$addr\", workspace = \"$start_ws\", follow = false })"
+    log "  extra window $addr → ws$start_ws"
   done
-
-  [[ $here =~ ^[0-9]+$ ]] && dispatch "hl.dsp.focus({ workspace = \"$here\" })"
   log "restore done"
+
+  # Splits are fixed as you visit each workspace (see watch_splits).
+  ( exec 5>&- 6>&- 7>&- 8>&-; watch_splits ) </dev/null >/dev/null 2>&1 &
+  disown
 }
 
 # Once per Hyprland session: the shell restarts within a session must not
