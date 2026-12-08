@@ -213,7 +213,7 @@ focused_block() {
   local connector
   connector=$(hyprctl monitors -j | jq -r '.[] | select(.focused) | .name')
   awk -F'\t' -v c="$connector" '$2 == c { print $1; exit }' \
-    "${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/monitor-workspaces" 2>/dev/null | grep -E '^[0-9]+$' || echo 0
+    "${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/monitors/workspaces" 2>/dev/null | grep -E '^[0-9]+$' || echo 0
 }
 
 # While restoring, windows of the layout's apps open on a hidden special
